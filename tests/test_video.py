@@ -9,6 +9,8 @@ from app.cache import FileIdCache
 from app.downloader import DownloadTooLarge, MAX_VIDEO_SIZE, download_video
 from app.handlers.filters import find_video_url, video_filter
 from app.handlers.main import UPLOAD_CHUNK_SIZE, download_video_callback
+from app.instagram import InstagramLoginError, download_authenticated
+from app.instagram_browser import BrowserLoginError, _proxy_options, _save_cookies, generate_cookies
 from app.progress import DownloadProgress
 
 
@@ -35,6 +37,62 @@ class VideoFilterTests(unittest.TestCase):
 
 
 class DownloaderTests(unittest.TestCase):
+    def test_browser_login_generates_cookie_file_for_yt_dlp(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            directory = Path(temp_dir)
+            cookie_path = directory / "instagram_auto_cookies.txt"
+            seen_options = []
+
+            class FakeYoutubeDL:
+                def __init__(self, options):
+                    seen_options.append(options)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    pass
+
+                def download(self, urls):
+                    (directory / "video.mp4").write_bytes(b"video")
+
+            def fake_generate(path):
+                path.write_text("cookies")
+
+            with patch("app.downloader.settings.INSTAGRAM_USERNAME", "account"), patch("app.downloader.settings.INSTAGRAM_PASSWORD", "password"), patch("app.downloader.settings.INSTAGRAM_AUTO_COOKIES_FILE", str(cookie_path)), patch("app.downloader.download_authenticated", side_effect=InstagramLoginError()), patch("app.downloader.generate_cookies", side_effect=fake_generate) as generator, patch("app.downloader.yt_dlp.YoutubeDL", FakeYoutubeDL):
+                download_video("https://www.instagram.com/reel/DexVgwdKzvk/", directory)
+            generator.assert_called_once_with(cookie_path)
+            self.assertEqual(seen_options[0]["cookiefile"], str(cookie_path))
+
+    def test_instagram_falls_back_when_password_login_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            directory = Path(temp_dir)
+
+            class FakeYoutubeDL:
+                def __init__(self, options):
+                    self.options = options
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    pass
+
+                def download(self, urls):
+                    (directory / "video.mp4").write_bytes(b"video")
+
+            with patch("app.downloader.settings.INSTAGRAM_USERNAME", "account"), patch("app.downloader.settings.INSTAGRAM_PASSWORD", "password"), patch("app.downloader.settings.INSTAGRAM_AUTO_COOKIES_FILE", str(directory / "auto_cookies.txt")), patch("app.downloader.download_authenticated", side_effect=InstagramLoginError()), patch("app.downloader.generate_cookies", side_effect=RuntimeError("browser login rejected")), patch("app.downloader.yt_dlp.YoutubeDL", FakeYoutubeDL):
+                self.assertEqual(download_video("https://www.instagram.com/reel/DexVgwdKzvk/", directory), directory / "video.mp4")
+
+    def test_instagram_credentials_use_authenticated_client(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            directory = Path(temp_dir)
+            target = directory / "video.mp4"
+            target.write_bytes(b"video")
+            with patch("app.downloader.settings.INSTAGRAM_USERNAME", "account"), patch("app.downloader.settings.INSTAGRAM_PASSWORD", "password"), patch("app.downloader.download_authenticated", return_value=target) as authenticated:
+                self.assertEqual(download_video("https://www.instagram.com/reel/DexVgwdKzvk/", directory), target)
+            authenticated.assert_called_once()
+
     def test_instagram_uses_configured_cookies(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             directory = Path(temp_dir)
@@ -121,6 +179,59 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await second.get("https://youtu.be/abc"), ("new-id", True))
             await second.delete("https://youtu.be/abc")
             self.assertIsNone(await FileIdCache(path).get("https://youtu.be/abc"))
+
+
+class InstagramTests(unittest.TestCase):
+    def test_failed_browser_login_has_cooldown(self):
+        with patch("app.instagram_browser._retry_after", 0.0), patch("app.instagram_browser._generate_cookies", side_effect=BrowserLoginError("HTTP 429")) as login:
+            with self.assertRaises(BrowserLoginError):
+                generate_cookies(Path("unused.txt"))
+            with self.assertRaises(BrowserLoginError):
+                generate_cookies(Path("unused.txt"))
+            self.assertEqual(login.call_count, 1)
+
+    def test_browser_cookies_are_saved_in_netscape_format(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "cookies.txt"
+            _save_cookies([{"name": "sessionid", "value": "secret", "domain": ".instagram.com", "path": "/", "secure": True, "expires": -1}], path)
+            self.assertTrue(path.read_text().startswith("# Netscape HTTP Cookie File"))
+            self.assertIn("sessionid", path.read_text())
+            self.assertEqual(_proxy_options("socks5://user:pass@proxy.example:1080")["server"], "socks5://proxy.example:1080")
+
+    def test_login_uses_proxy_and_reuses_saved_session(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            session_path = Path(temp_dir) / "session.json"
+            events = []
+
+            class FakeClient:
+                def set_proxy(self, proxy):
+                    events.append(("proxy", proxy))
+
+                def load_settings(self, path):
+                    events.append(("load", path))
+
+                def login(self, username, password, verification_code=""):
+                    events.append(("login", username, password))
+
+                def dump_settings(self, path):
+                    Path(path).write_text("session")
+
+                def media_pk_from_url(self, url):
+                    return 123
+
+                def video_download(self, pk, folder):
+                    path = folder / "video.mp4"
+                    path.write_bytes(b"video")
+                    return path
+
+            with patch("app.instagram.Client", FakeClient), patch("app.instagram.settings.PROXY_URL", "socks5://proxy:1080"), patch("app.instagram.settings.INSTAGRAM_USERNAME", "account"), patch("app.instagram.settings.INSTAGRAM_PASSWORD", "password"), patch("app.instagram.settings.INSTAGRAM_SESSION_FILE", str(session_path)), patch("app.instagram._client", None):
+                download_authenticated("https://www.instagram.com/reel/ABC/", Path(temp_dir))
+                self.assertIn(("proxy", "socks5://proxy:1080"), events)
+                self.assertIn(("login", "account", "password"), events)
+                self.assertTrue(session_path.exists())
+                with patch("app.instagram._client", None):
+                    download_authenticated("https://www.instagram.com/reel/ABC/", Path(temp_dir))
+                self.assertIn(("load", session_path), events)
 
 
 class HandlerTests(unittest.IsolatedAsyncioTestCase):
