@@ -1,18 +1,13 @@
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     BOT_TOKEN: str
-    DOWNLOAD_FOLDER: str
-    PARSER_API_BASE_URL: str
+    PROXY_URL: str
+    CACHE_DB_PATH: str = "/data/file_ids.sqlite3"
+    INSTAGRAM_COOKIES_FILE: str | None = None
 
-    S3_ACCESS_KEY: str
-    S3_SECRET_KEY: str
-    S3_ENDPOINT_URL: str
-    S3_BUCKET_NAME: str
-
-    class Config:
-        env_file = '.env'
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 
 settings = Settings()

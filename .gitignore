@@ -2,6 +2,7 @@
 *.log
 ffmpeg_local
 download
+data/
 .venv
 .idea
 test.py

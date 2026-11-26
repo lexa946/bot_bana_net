@@ -5,5 +5,10 @@ services:
       context: .
       dockerfile: Dockerfile
     image: bot_bana_net:latest
+    env_file:
+      - .env
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
     volumes:
-      - ./.env:/.env:ro
+      - ./app:/app/app:ro
+      - ./data:/data

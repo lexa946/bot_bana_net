@@ -12,7 +12,7 @@ from app.handlers.main import router as main_router
 bot = Bot(
     token=settings.BOT_TOKEN,
     default=DefaultBotProperties(parse_mode='HTML'),
-    session=AiohttpSession(timeout=120),
+    session=AiohttpSession(timeout=300),
 )
 storage = MemoryStorage()
 dp = Dispatcher(storage=storage)
