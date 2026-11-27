@@ -57,12 +57,13 @@ async def download_video_callback(callback: CallbackQuery):
         logger.error("Video cache read failed: %s", type(exc).__name__)
         cached = None
     if cached:
-        file_id, is_video = cached
+        file_id, is_video, quality_reduced = cached
+        caption = AnswerMessage.QUALITY_REDUCED if quality_reduced else None
         try:
             if is_video:
-                await callback.message.answer_video(file_id, reply_to_message_id=source.message_id)
+                await callback.message.answer_video(file_id, caption=caption, reply_to_message_id=source.message_id)
             else:
-                await callback.message.answer_document(file_id, reply_to_message_id=source.message_id)
+                await callback.message.answer_document(file_id, caption=caption, reply_to_message_id=source.message_id)
             await callback.message.delete()
             return
         except TelegramBadRequest:
@@ -81,23 +82,24 @@ async def download_video_callback(callback: CallbackQuery):
         async with download_slots:
             with TemporaryDirectory(prefix="bana_net_") as temp_dir:
                 try:
-                    path = await asyncio.to_thread(
+                    result = await asyncio.to_thread(
                         download_video, url, Path(temp_dir), progress.update_from_thread,
                     )
                 finally:
                     await progress.stop()
                 await callback.message.edit_text("📤 Отправляю видео в чат…")
-                video = FSInputFile(path, chunk_size=UPLOAD_CHUNK_SIZE)
-                is_video = path.suffix.lower() == ".mp4"
+                video = FSInputFile(result.path, chunk_size=UPLOAD_CHUNK_SIZE)
+                is_video = result.path.suffix.lower() == ".mp4"
+                caption = AnswerMessage.QUALITY_REDUCED if result.quality_reduced else None
                 if is_video:
-                    sent = await callback.message.answer_video(video, reply_to_message_id=source.message_id)
+                    sent = await callback.message.answer_video(video, caption=caption, reply_to_message_id=source.message_id)
                     media = sent.video
                 else:
-                    sent = await callback.message.answer_document(video, reply_to_message_id=source.message_id)
+                    sent = await callback.message.answer_document(video, caption=caption, reply_to_message_id=source.message_id)
                     media = sent.document
                 if media is not None and isinstance(media.file_id, str):
                     try:
-                        await sent_files.put(url, media.file_id, is_video)
+                        await sent_files.put(url, media.file_id, is_video, result.quality_reduced)
                     except sqlite3.Error as exc:
                         logger.error("Video cache write failed: %s", type(exc).__name__)
         await callback.message.delete()

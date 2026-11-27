@@ -1,4 +1,5 @@
 from pathlib import Path
+from dataclasses import dataclass
 import logging
 from time import monotonic
 from typing import Callable
@@ -7,11 +8,12 @@ from urllib.parse import urlsplit
 import yt_dlp
 
 from app.config import settings
-from app.instagram import InstagramLoginError, download_authenticated
+from app.instagram import InstagramLoginError, InstagramTooLarge, download_authenticated
 from app.instagram_browser import generate_cookies
+from app.quality import choices_for
 
 
-MAX_VIDEO_SIZE = 49_000_000
+MAX_VIDEO_SIZE = 50_000_000
 logger = logging.getLogger(__name__)
 
 
@@ -19,11 +21,50 @@ class DownloadTooLarge(Exception):
     pass
 
 
+@dataclass(frozen=True)
+class DownloadResult:
+    path: Path
+    quality_reduced: bool = False
+
+
+def _download_selected(url: str, directory: Path, options: dict, on_progress) -> DownloadResult:
+    with yt_dlp.YoutubeDL(options) as downloader:
+        info = downloader.extract_info(url, download=False)
+    if not info:
+        raise RuntimeError("Video metadata is unavailable")
+    choices, best_rank = choices_for(info, MAX_VIDEO_SIZE)
+    if not choices:
+        raise DownloadTooLarge()
+
+    for choice in choices:
+        if on_progress:
+            on_progress(f"Выбрано качество {choice.height}p", None)
+        attempt_options = {**options, "format": choice.selector}
+        try:
+            with yt_dlp.YoutubeDL(attempt_options) as downloader:
+                downloader.download([url])
+            files = [path for path in directory.glob("video.*") if path.is_file() and not path.name.endswith((".part", ".ytdl"))]
+            if files:
+                path = max(files, key=lambda item: item.stat().st_size)
+                if path.stat().st_size <= MAX_VIDEO_SIZE:
+                    return DownloadResult(path, choice.rank < best_rank)
+        except DownloadTooLarge:
+            pass
+        except yt_dlp.utils.DownloadError as exc:
+            # yt-dlp may reject a stream after learning its size from HTTP headers.
+            if "file is larger than max-filesize" not in str(exc).lower() and "larger than max-filesize" not in str(exc).lower():
+                raise
+        for path in directory.glob("video.*"):
+            if path.is_file():
+                path.unlink()
+    raise DownloadTooLarge()
+
+
 def download_video(
     url: str,
     directory: Path,
     on_progress: Callable[[str, int | None], None] | None = None,
-) -> Path:
+) -> DownloadResult:
     is_instagram = urlsplit(url).hostname in {"instagram.com", "www.instagram.com", "m.instagram.com"}
     if is_instagram and bool(settings.INSTAGRAM_USERNAME) != bool(settings.INSTAGRAM_PASSWORD):
         raise InstagramLoginError("Both Instagram credentials are required")
@@ -34,7 +75,9 @@ def download_video(
 
     if auto_cookie_path and not auto_cookie_path.is_file():
         try:
-            path = download_authenticated(url, directory, on_progress)
+            instagram_result = download_authenticated(url, directory, on_progress)
+        except InstagramTooLarge as exc:
+            raise DownloadTooLarge() from exc
         except InstagramLoginError as exc:
             cause_name = type(exc.__cause__).__name__ if exc.__cause__ else "Unknown"
             logger.warning("Instagram rejected password login: %s", cause_name)
@@ -46,9 +89,9 @@ def download_video(
             except Exception as browser_exc:
                 logger.warning("Instagram browser login failed: %s", type(browser_exc).__name__)
         else:
-            if path.stat().st_size > MAX_VIDEO_SIZE:
+            if instagram_result.path.stat().st_size > MAX_VIDEO_SIZE:
                 raise DownloadTooLarge()
-            return path
+            return DownloadResult(instagram_result.path, instagram_result.quality_reduced)
 
     last_report = 0.0
     last_stage = ""
@@ -80,7 +123,6 @@ def download_video(
     options = {
         "proxy": settings.PROXY_URL,
         "outtmpl": str(directory / "video.%(ext)s"),
-        "format": "bestvideo[ext=mp4][height<=720]+bestaudio[ext=m4a]/best[ext=mp4][height<=720]/best[ext=mp4]/best",
         "merge_output_format": "mp4",
         "noplaylist": True,
         "playlist_items": "1",
@@ -100,8 +142,7 @@ def download_video(
             options["cookiefile"] = str(auto_cookie_path)
 
     try:
-        with yt_dlp.YoutubeDL(options) as downloader:
-            downloader.download([url])
+        return _download_selected(url, directory, options, on_progress)
     except yt_dlp.utils.DownloadError as exc:
         auth_error = "login" in str(exc).lower() or "rate-limit" in str(exc).lower()
         if not auth_error or not auto_cookie_path or generated_cookies or not auto_cookie_path.is_file():
@@ -109,13 +150,4 @@ def download_video(
         if on_progress:
             on_progress("Обновляю вход Instagram", None)
         generate_cookies(auto_cookie_path)
-        with yt_dlp.YoutubeDL(options) as downloader:
-            downloader.download([url])
-
-    files = [path for path in directory.glob("video.*") if path.is_file() and not path.name.endswith((".part", ".ytdl"))]
-    if not files:
-        raise RuntimeError("Video was not downloaded")
-    path = max(files, key=lambda item: item.stat().st_size)
-    if path.stat().st_size > MAX_VIDEO_SIZE:
-        raise DownloadTooLarge()
-    return path
+        return _download_selected(url, directory, options, on_progress)
