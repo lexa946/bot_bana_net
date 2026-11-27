@@ -10,11 +10,10 @@ from aiogram.filters import Command
 from aiogram.types import CallbackQuery, FSInputFile, Message
 from yt_dlp.utils import DownloadError
 
-from app.downloader import DownloadTooLarge, download_video
+from app.downloader import DownloadTooLarge, InstagramAccessRestricted, download_video
 from app.cache import FileIdCache
 from app.config import settings
 from app.handlers.filters import find_video_url, video_filter
-from app.instagram import InstagramLoginError
 from app.keyboards.main import yes_no_keyboard
 from app.messages import AnswerMessage
 from app.progress import DownloadProgress
@@ -106,10 +105,9 @@ async def download_video_callback(callback: CallbackQuery):
     except DownloadTooLarge:
         await progress.stop()
         await callback.message.edit_text(AnswerMessage.TOO_MUCH_SIZE)
-    except InstagramLoginError:
+    except InstagramAccessRestricted:
         await progress.stop()
-        logger.error("Instagram login failed")
-        await callback.message.edit_text(AnswerMessage.INSTAGRAM_LOGIN_FAILED)
+        await callback.message.edit_text(AnswerMessage.INSTAGRAM_ACCESS_RESTRICTED)
     except DownloadError as exc:
         await progress.stop()
         description = str(exc).lower()
