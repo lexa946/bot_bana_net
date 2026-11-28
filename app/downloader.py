@@ -28,14 +28,18 @@ class DownloadResult:
     quality_reduced: bool = False
 
 
-def _prepare_mp4(source: Path, target: Path) -> None:
+def _prepare_mp4(source: Path, target: Path, video_bitrate: int | None = None) -> None:
+    rate_options = []
+    if video_bitrate is not None:
+        rate_options = ["-maxrate", str(video_bitrate), "-bufsize", str(video_bitrate)]
     run(
         [
-            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
             "-i", str(source), "-map", "0:v:0", "-map", "0:a:0?",
             "-vf", "scale='min(iw,1920)':'min(ih,1920)':force_original_aspect_ratio=decrease:force_divisible_by=2",
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "22",
-            "-fpsmax", "30", "-fps_mode", "cfr", "-c:a", "aac", "-ac", "2",
+            *rate_options,
+            "-fpsmax", "30", "-fps_mode", "cfr", "-c:a", "aac", "-b:a", "96k", "-ac", "2",
             "-movflags", "+faststart", str(target),
         ],
         check=True,
@@ -65,8 +69,18 @@ def _download_selected(url: str, directory: Path, options: dict, on_progress) ->
                 if path.stat().st_size <= MAX_VIDEO_SIZE:
                     target = directory / "video.telegram.mp4"
                     _prepare_mp4(path, target)
+                    compressed = target.stat().st_size > MAX_VIDEO_SIZE
+                    if compressed:
+                        duration = float(run(
+                            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                             "-of", "default=noprint_wrappers=1:nokey=1", str(target)],
+                            check=True, capture_output=True, text=True, timeout=30,
+                        ).stdout)
+                        video_bitrate = int(MAX_VIDEO_SIZE * 8 * 0.95 / (duration + 1)) - 96_000
+                        if video_bitrate > 0:
+                            _prepare_mp4(path, target, video_bitrate)
                     if target.stat().st_size <= MAX_VIDEO_SIZE:
-                        return DownloadResult(target, choice.rank < best_rank)
+                        return DownloadResult(target, compressed or choice.rank < best_rank)
         except DownloadTooLarge:
             pass
         except yt_dlp.utils.DownloadError as exc:
@@ -116,7 +130,7 @@ def download_video(
     options = {
         "proxy": settings.PROXY_URL,
         "outtmpl": str(directory / "video.%(ext)s"),
-        "merge_output_format": "mp4",
+        "merge_output_format": "mkv",
         "noplaylist": True,
         "playlist_items": "1",
         "max_filesize": MAX_VIDEO_SIZE,

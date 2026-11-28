@@ -27,17 +27,18 @@ def _size(fmt: dict, duration: float | None) -> tuple[int | None, bool]:
 def choices_for(info: dict, max_size: int) -> tuple[list[FormatChoice], tuple | None]:
     formats = info.get("formats") or []
     duration = info.get("duration")
-    # Telegram's mobile players are much less tolerant of VP9/AV1 (even in
-    # an MP4 container). Keep uploads on the broadly supported H.264/AAC path.
-    videos = [fmt for fmt in formats if str(fmt.get("vcodec") or "").startswith("avc1") and (fmt.get("height") or 0) >= MIN_HEIGHT]
-    audios = [fmt for fmt in formats if fmt.get("vcodec") == "none" and str(fmt.get("acodec") or "").startswith("mp4a")]
+    videos = [fmt for fmt in formats if fmt.get("vcodec") not in (None, "none") and (fmt.get("height") or 0) >= MIN_HEIGHT]
+    audios = [
+        fmt for fmt in formats
+        if fmt.get("format_id") and fmt.get("vcodec") == "none" and fmt.get("acodec") not in (None, "none")
+    ]
     choices = []
 
     for video in videos:
-        if not video.get("format_id") or video.get("ext") != "mp4":
+        if not video.get("format_id"):
             continue
-        has_audio = str(video.get("acodec") or "").startswith("mp4a")
-        streams = [None] if has_audio else [audio for audio in audios if audio.get("ext") == "m4a" and audio.get("format_id")]
+        has_audio = video.get("acodec") not in (None, "none")
+        streams = [None] if has_audio or not audios else audios
         for audio in streams:
             video_size, video_approx = _size(video, duration)
             audio_size, audio_approx = _size(audio, duration) if audio else (0, False)
@@ -58,6 +59,6 @@ def choices_for(info: dict, max_size: int) -> tuple[list[FormatChoice], tuple | 
     if not choices:
         return [], None
     best_rank = max(choice.rank for choice in choices)
-    fitting = [choice for choice in choices if choice.size is None or choice.size <= max_size]
+    fitting = [choice for choice in choices if choice.size is None or choice.size <= max_size or choice.approximate]
     fitting.sort(key=lambda choice: (choice.rank, choice.size is not None), reverse=True)
     return fitting, best_rank
