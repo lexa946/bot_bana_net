@@ -1,5 +1,6 @@
 from pathlib import Path
 from dataclasses import dataclass
+from subprocess import run
 from time import monotonic
 from typing import Callable
 from urllib.parse import urlsplit
@@ -27,6 +28,21 @@ class DownloadResult:
     quality_reduced: bool = False
 
 
+def _prepare_mp4(source: Path, target: Path) -> None:
+    run(
+        [
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-i", str(source), "-map", "0:v:0", "-map", "0:a:0?",
+            "-vf", "scale='min(iw,1920)':'min(ih,1920)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "22",
+            "-fpsmax", "30", "-fps_mode", "cfr", "-c:a", "aac", "-ac", "2",
+            "-movflags", "+faststart", str(target),
+        ],
+        check=True,
+        timeout=300,
+    )
+
+
 def _download_selected(url: str, directory: Path, options: dict, on_progress) -> DownloadResult:
     with yt_dlp.YoutubeDL(options) as downloader:
         info = downloader.extract_info(url, download=False)
@@ -47,7 +63,10 @@ def _download_selected(url: str, directory: Path, options: dict, on_progress) ->
             if files:
                 path = max(files, key=lambda item: item.stat().st_size)
                 if path.stat().st_size <= MAX_VIDEO_SIZE:
-                    return DownloadResult(path, choice.rank < best_rank)
+                    target = directory / "video.telegram.mp4"
+                    _prepare_mp4(path, target)
+                    if target.stat().st_size <= MAX_VIDEO_SIZE:
+                        return DownloadResult(target, choice.rank < best_rank)
         except DownloadTooLarge:
             pass
         except yt_dlp.utils.DownloadError as exc:

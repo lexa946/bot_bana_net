@@ -2,6 +2,7 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
+from shutil import copyfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -44,6 +45,11 @@ class VideoFilterTests(unittest.TestCase):
 
 
 class DownloaderTests(unittest.TestCase):
+    def setUp(self):
+        preparation = patch("app.downloader._prepare_mp4", side_effect=copyfile)
+        preparation.start()
+        self.addCleanup(preparation.stop)
+
     def test_selects_highest_fitting_quality_before_download(self):
         info = {"duration": 120, "formats": [
             {"format_id": "1080", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 1080, "filesize": MAX_VIDEO_SIZE + 1},
@@ -196,7 +202,7 @@ class DownloaderTests(unittest.TestCase):
 
             self_test = self
             with patch("app.downloader.settings.PROXY_URL", "socks5://proxy:1080"), patch("app.downloader.yt_dlp.YoutubeDL", FakeYoutubeDL):
-                self.assertEqual(download_video("https://youtu.be/abc", directory, lambda stage, percent: updates.append((stage, percent))).path, directory / "video.mp4")
+                self.assertEqual(download_video("https://youtu.be/abc", directory, lambda stage, percent: updates.append((stage, percent))).path, directory / "video.telegram.mp4")
             self.assertIn(("Загружаю видео", 50), updates)
 
     def test_rejects_file_above_telegram_limit(self):
@@ -287,6 +293,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         message.answer_video.assert_awaited_once()
         self.assertEqual(message.answer_video.await_args.args[0].chunk_size, UPLOAD_CHUNK_SIZE)
         self.assertEqual(message.answer_video.await_args.kwargs["reply_to_message_id"], 42)
+        self.assertTrue(message.answer_video.await_args.kwargs["supports_streaming"])
         message.delete.assert_awaited_once()
 
     async def test_restricted_instagram_has_specific_message(self):
@@ -311,6 +318,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
             path.write_bytes(b"video")
             return DownloadResult(path, quality_reduced=True)
 
+        await FileIdCache(self.cache_path).put(source.text, "old-file-id", True)
         with patch("app.handlers.main.download_video", Mock(side_effect=fake_download)) as downloader:
             await download_video_callback(callback)
             with patch("app.handlers.main.sent_files", FileIdCache(self.cache_path)):
