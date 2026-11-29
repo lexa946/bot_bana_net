@@ -6,6 +6,9 @@ from shutil import copyfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import DeleteMessage
+
 from app.cache import FileIdCache
 from app.downloader import DownloadResult, DownloadTooLarge, InstagramAccessRestricted, MAX_VIDEO_SIZE, download_video
 from app.handlers.filters import find_video_url, video_filter
@@ -18,7 +21,7 @@ from yt_dlp.utils import DownloadError
 
 def sample_info():
     return {"duration": 60, "formats": [
-        {"format_id": "v360", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 360, "filesize": 10_000_000},
+        {"protocol": "https", "format_id": "v360", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 360, "filesize": 10_000_000},
     ]}
 
 
@@ -46,15 +49,19 @@ class VideoFilterTests(unittest.TestCase):
 
 class DownloaderTests(unittest.TestCase):
     def setUp(self):
-        preparation = patch("app.downloader._prepare_mp4", side_effect=copyfile)
+        def prepare(source, target, video_bitrate=None):
+            copyfile(source, target)
+            return 1080, 1920
+
+        preparation = patch("app.downloader._prepare_mp4", side_effect=prepare)
         preparation.start()
         self.addCleanup(preparation.stop)
 
     def test_selects_highest_fitting_quality_before_download(self):
         info = {"duration": 120, "formats": [
-            {"format_id": "1080", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 1080, "filesize": MAX_VIDEO_SIZE + 1},
-            {"format_id": "720", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 720, "filesize": 30_000_000},
-            {"format_id": "360", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 360, "filesize": 10_000_000},
+            {"protocol": "https", "format_id": "1080", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 1080, "filesize": MAX_VIDEO_SIZE + 1},
+            {"protocol": "https", "format_id": "720", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 720, "filesize": 30_000_000},
+            {"protocol": "https", "format_id": "360", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 360, "filesize": 10_000_000},
         ]}
         with tempfile.TemporaryDirectory() as temp_dir:
             directory = Path(temp_dir)
@@ -84,8 +91,8 @@ class DownloaderTests(unittest.TestCase):
 
     def test_known_oversized_formats_never_start_download(self):
         info = {"formats": [
-            {"format_id": "high", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 1080, "filesize": MAX_VIDEO_SIZE + 1},
-            {"format_id": "tiny", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 240, "filesize": 1_000_000},
+            {"protocol": "https", "format_id": "high", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 1080, "filesize": MAX_VIDEO_SIZE + 1},
+            {"protocol": "https", "format_id": "tiny", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 240, "filesize": 1_000_000},
         ]}
 
         class FakeYoutubeDL:
@@ -110,8 +117,8 @@ class DownloaderTests(unittest.TestCase):
 
     def test_tries_lower_quality_when_estimate_was_too_small(self):
         info = {"formats": [
-            {"format_id": "720", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 720, "filesize_approx": 20_000_000},
-            {"format_id": "360", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 360, "filesize": 10_000_000},
+            {"protocol": "https", "format_id": "720", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 720, "filesize_approx": 20_000_000},
+            {"protocol": "https", "format_id": "360", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 360, "filesize": 10_000_000},
         ]}
         with tempfile.TemporaryDirectory() as temp_dir:
             directory = Path(temp_dir)
@@ -259,9 +266,9 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
 class QualityTests(unittest.TestCase):
     def test_combines_video_and_audio_sizes(self):
         info = {"formats": [
-            {"format_id": "video", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 720, "filesize": 45_000_000},
-            {"format_id": "audio", "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "filesize": 6_000_000},
-            {"format_id": "small", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 360, "filesize": 10_000_000},
+            {"protocol": "https", "format_id": "video", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 720, "filesize": 45_000_000},
+            {"protocol": "https", "format_id": "audio", "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "filesize": 6_000_000},
+            {"protocol": "https", "format_id": "small", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 360, "filesize": 10_000_000},
         ]}
         choices, best_rank = choices_for(info, MAX_VIDEO_SIZE)
         self.assertEqual([item.selector for item in choices], ["small"])
@@ -276,17 +283,24 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         cache_patch = patch("app.handlers.main.sent_files", FileIdCache(self.cache_path))
         cache_patch.start()
         self.addCleanup(cache_patch.stop)
+        self.chat = SimpleNamespace(id=1)
 
     async def test_sends_video_to_original_chat(self):
         source = SimpleNamespace(text="https://youtu.be/abc", caption=None, message_id=42)
-        message = SimpleNamespace(reply_to_message=source, edit_text=AsyncMock(), answer_video=AsyncMock(), answer_document=AsyncMock(), delete=AsyncMock())
+        message = SimpleNamespace(
+            chat=self.chat, message_id=43, reply_to_message=source, edit_text=AsyncMock(),
+            answer_video=AsyncMock(), answer_document=AsyncMock(),
+            delete=AsyncMock(side_effect=TelegramBadRequest(
+                method=DeleteMessage(chat_id=1, message_id=43), message="Message can't be deleted",
+            )),
+        )
         callback = SimpleNamespace(message=message, answer=AsyncMock())
 
         def fake_download(url, directory, on_progress):
             path = directory / "video.mp4"
             path.write_bytes(b"video")
             on_progress("Загружаю видео", 75)
-            return DownloadResult(path)
+            return DownloadResult(path, width=1080, height=1920)
 
         with patch("app.handlers.main.download_video", fake_download):
             await download_video_callback(callback)
@@ -294,11 +308,14 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message.answer_video.await_args.args[0].chunk_size, UPLOAD_CHUNK_SIZE)
         self.assertEqual(message.answer_video.await_args.kwargs["reply_to_message_id"], 42)
         self.assertTrue(message.answer_video.await_args.kwargs["supports_streaming"])
+        self.assertEqual(message.answer_video.await_args.kwargs["width"], 1080)
+        self.assertEqual(message.answer_video.await_args.kwargs["height"], 1920)
         message.delete.assert_awaited_once()
+        self.assertNotIn(unittest.mock.call(AnswerMessage.ERROR), message.edit_text.await_args_list)
 
     async def test_restricted_instagram_has_specific_message(self):
         source = SimpleNamespace(text="https://www.instagram.com/reel/DgIV1NgMmI1/", caption=None, message_id=42)
-        message = SimpleNamespace(reply_to_message=source, edit_text=AsyncMock(), delete=AsyncMock())
+        message = SimpleNamespace(chat=self.chat, message_id=43, reply_to_message=source, edit_text=AsyncMock(), delete=AsyncMock())
         callback = SimpleNamespace(message=message, answer=AsyncMock())
         with patch("app.handlers.main.download_video", side_effect=InstagramAccessRestricted):
             await download_video_callback(callback)
@@ -307,7 +324,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
     async def test_reuses_telegram_file_id_for_repeated_link(self):
         source = SimpleNamespace(text="https://youtu.be/abc", caption=None, message_id=42)
         message = SimpleNamespace(
-            reply_to_message=source, edit_text=AsyncMock(),
+            chat=self.chat, message_id=43, reply_to_message=source, edit_text=AsyncMock(),
             answer_video=AsyncMock(return_value=SimpleNamespace(video=SimpleNamespace(file_id="telegram-file-id"))),
             answer_document=AsyncMock(), delete=AsyncMock(),
         )

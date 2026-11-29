@@ -1,5 +1,6 @@
 from pathlib import Path
 from dataclasses import dataclass
+import json
 from subprocess import run
 from time import monotonic
 from typing import Callable
@@ -26,25 +27,60 @@ class InstagramAccessRestricted(Exception):
 class DownloadResult:
     path: Path
     quality_reduced: bool = False
+    width: int | None = None
+    height: int | None = None
 
 
-def _prepare_mp4(source: Path, target: Path, video_bitrate: int | None = None) -> None:
+def _media_streams(path: Path) -> list[dict]:
+    probe = run(
+        ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(path)],
+        check=True, capture_output=True, text=True, timeout=30,
+    )
+    return json.loads(probe.stdout)["streams"]
+
+
+def _prepare_mp4(source: Path, target: Path, video_bitrate: int | None = None) -> tuple[int, int]:
+    streams = _media_streams(source)
+    video = next(stream for stream in streams if stream["codec_type"] == "video")
+    audio = next((stream for stream in streams if stream["codec_type"] == "audio"), None)
+    rotated = any(item.get("rotation") for item in video.get("side_data_list", []))
     rate_options = []
     if video_bitrate is not None:
         rate_options = ["-maxrate", str(video_bitrate), "-bufsize", str(video_bitrate)]
+    copy_video = (
+        video_bitrate is None and not rotated and video["codec_name"] == "h264"
+        and video.get("pix_fmt") == "yuv420p"
+        and video.get("sample_aspect_ratio") in {None, "N/A", "1:1"}
+        and max(video["width"], video["height"]) <= 1920
+    )
+    if copy_video:
+        encoding = ["-c:v", "copy"]
+    else:
+        # FFmpeg applies display rotation before filtering. Preserve the resulting display ratio.
+        height = "min(ih,min(1920,1920/dar))"
+        encoding = [
+            "-vf", f"scale='trunc(({height})*dar/2)*2':'trunc(({height})/2)*2',setsar=1",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "23",
+            *rate_options,
+        ]
+    audio_encoding = (
+        ["-c:a", "copy"] if audio is None or (video_bitrate is None and audio["codec_name"] == "aac")
+        else ["-c:a", "aac", "-b:a", "96k", "-ac", "2"]
+    )
     run(
         [
             "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
             "-i", str(source), "-map", "0:v:0", "-map", "0:a:0?",
-            "-vf", "scale='min(iw,1920)':'min(ih,1920)':force_original_aspect_ratio=decrease:force_divisible_by=2",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "22",
-            *rate_options,
-            "-fpsmax", "30", "-fps_mode", "cfr", "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+            *encoding, *audio_encoding,
             "-movflags", "+faststart", str(target),
         ],
         check=True,
         timeout=300,
     )
+    if copy_video:
+        return video["width"], video["height"]
+    prepared = next(stream for stream in _media_streams(target) if stream["codec_type"] == "video")
+    return prepared["width"], prepared["height"]
 
 
 def _download_selected(url: str, directory: Path, options: dict, on_progress) -> DownloadResult:
@@ -68,7 +104,7 @@ def _download_selected(url: str, directory: Path, options: dict, on_progress) ->
                 path = max(files, key=lambda item: item.stat().st_size)
                 if path.stat().st_size <= MAX_VIDEO_SIZE:
                     target = directory / "video.telegram.mp4"
-                    _prepare_mp4(path, target)
+                    width, height = _prepare_mp4(path, target)
                     compressed = target.stat().st_size > MAX_VIDEO_SIZE
                     if compressed:
                         duration = float(run(
@@ -78,9 +114,9 @@ def _download_selected(url: str, directory: Path, options: dict, on_progress) ->
                         ).stdout)
                         video_bitrate = int(MAX_VIDEO_SIZE * 8 * 0.95 / (duration + 1)) - 96_000
                         if video_bitrate > 0:
-                            _prepare_mp4(path, target, video_bitrate)
+                            width, height = _prepare_mp4(path, target, video_bitrate)
                     if target.stat().st_size <= MAX_VIDEO_SIZE:
-                        return DownloadResult(target, compressed or choice.rank < best_rank)
+                        return DownloadResult(target, compressed or choice.rank < best_rank, width, height)
         except DownloadTooLarge:
             pass
         except yt_dlp.utils.DownloadError as exc:

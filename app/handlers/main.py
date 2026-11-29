@@ -1,11 +1,13 @@
 import asyncio
 import logging
 import sqlite3
+from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 
 from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, FSInputFile, Message
 from yt_dlp.utils import DownloadError
@@ -22,6 +24,7 @@ router = Router()
 logger = logging.getLogger(__name__)
 download_slots = asyncio.Semaphore(3)
 sent_files = FileIdCache(settings.CACHE_DB_PATH)
+active_requests: set[tuple[int, int]] = set()
 UPLOAD_CHUNK_SIZE = 256 * 1024
 
 
@@ -43,14 +46,38 @@ async def delete_message(callback: CallbackQuery):
 
 @router.callback_query(F.data == "yes")
 async def download_video_callback(callback: CallbackQuery):
-    await callback.answer()
+    key = (callback.message.chat.id, callback.message.message_id)
+    if key in active_requests:
+        with suppress(TelegramAPIError):
+            await callback.answer()
+        return
+    active_requests.add(key)
+    try:
+        with suppress(TelegramAPIError):
+            await callback.answer()
+        await deliver_video(callback)
+    finally:
+        active_requests.discard(key)
+
+
+async def remove_status(message: Message) -> None:
+    try:
+        await message.delete()
+    except TelegramAPIError as exc:
+        logger.warning("Could not remove video status: %s", type(exc).__name__)
+
+
+async def deliver_video(callback: CallbackQuery):
     source = callback.message.reply_to_message
     url = find_video_url((source.text or source.caption) if source else None)
     if not url:
         await callback.message.edit_text(AnswerMessage.ERROR)
         return
 
-    cache_key = f"telegram-mp4-v1:{url}"
+    parsed = urlsplit(url)
+    shorts = parsed.hostname in {"youtube.com", "www.youtube.com", "m.youtube.com"} and parsed.path.startswith("/shorts/")
+    cache_url = f"https://www.youtube.com{parsed.path.rstrip('/')}" if shorts else url
+    cache_key = f"telegram-mp4-v2:{cache_url}"
     try:
         cached = await sent_files.get(cache_key)
     except sqlite3.Error as exc:
@@ -61,11 +88,11 @@ async def download_video_callback(callback: CallbackQuery):
         caption = AnswerMessage.QUALITY_REDUCED if quality_reduced else None
         try:
             if is_video:
-                await callback.message.answer_video(file_id, caption=caption, reply_to_message_id=source.message_id)
+                await callback.message.answer_video(
+                    file_id, caption=caption, reply_to_message_id=source.message_id, supports_streaming=True,
+                )
             else:
                 await callback.message.answer_document(file_id, caption=caption, reply_to_message_id=source.message_id)
-            await callback.message.delete()
-            return
         except TelegramBadRequest:
             try:
                 await sent_files.delete(cache_key)
@@ -75,9 +102,14 @@ async def download_video_callback(callback: CallbackQuery):
             logger.error("Cached video delivery failed: %s", type(exc).__name__)
             await callback.message.edit_text(AnswerMessage.ERROR)
             return
+        else:
+            await remove_status(callback.message)
+            return
 
     progress = DownloadProgress(callback.message)
-    await progress.start()
+    with suppress(TelegramAPIError):
+        await progress.start()
+    delivered = False
     try:
         async with download_slots:
             with TemporaryDirectory(prefix="bana_net_") as temp_dir:
@@ -87,24 +119,28 @@ async def download_video_callback(callback: CallbackQuery):
                     )
                 finally:
                     await progress.stop()
-                await callback.message.edit_text("📤 Отправляю видео в чат…")
+                with suppress(TelegramAPIError):
+                    await callback.message.edit_text("📤 Отправляю видео в чат…")
                 video = FSInputFile(result.path, chunk_size=UPLOAD_CHUNK_SIZE)
                 is_video = result.path.suffix.lower() == ".mp4"
                 caption = AnswerMessage.QUALITY_REDUCED if result.quality_reduced else None
                 if is_video:
                     sent = await callback.message.answer_video(
                         video, caption=caption, reply_to_message_id=source.message_id, supports_streaming=True,
+                        width=result.width, height=result.height,
                     )
+                    delivered = True
                     media = sent.video
                 else:
                     sent = await callback.message.answer_document(video, caption=caption, reply_to_message_id=source.message_id)
+                    delivered = True
                     media = sent.document
                 if media is not None and isinstance(media.file_id, str):
                     try:
                         await sent_files.put(cache_key, media.file_id, is_video, result.quality_reduced)
                     except sqlite3.Error as exc:
                         logger.error("Video cache write failed: %s", type(exc).__name__)
-        await callback.message.delete()
+        await remove_status(callback.message)
     except DownloadTooLarge:
         await progress.stop()
         await callback.message.edit_text(AnswerMessage.TOO_MUCH_SIZE)
@@ -122,4 +158,5 @@ async def download_video_callback(callback: CallbackQuery):
     except Exception as exc:
         await progress.stop()
         logger.error("Video delivery failed: %s", type(exc).__name__)
-        await callback.message.edit_text(AnswerMessage.ERROR)
+        if not delivered:
+            await callback.message.edit_text(AnswerMessage.ERROR)
