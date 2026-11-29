@@ -27,10 +27,18 @@ def _size(fmt: dict, duration: float | None) -> tuple[int | None, bool]:
 def choices_for(info: dict, max_size: int) -> tuple[list[FormatChoice], tuple | None]:
     formats = info.get("formats") or []
     duration = info.get("duration")
-    videos = [fmt for fmt in formats if fmt.get("vcodec") not in (None, "none") and (fmt.get("height") or 0) >= MIN_HEIGHT]
+    videos = [
+        fmt for fmt in formats
+        if fmt.get("vcodec") not in (None, "none")
+        and (fmt.get("height") or 0) >= MIN_HEIGHT
+        and fmt.get("protocol") in {"https", "http"}
+    ]
     audios = [
         fmt for fmt in formats
-        if fmt.get("format_id") and fmt.get("vcodec") == "none" and fmt.get("acodec") not in (None, "none")
+        if fmt.get("format_id")
+        and fmt.get("vcodec") == "none"
+        and fmt.get("acodec") not in (None, "none")
+        and fmt.get("protocol") in {"https", "http"}
     ]
     choices = []
 
